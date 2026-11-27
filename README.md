@@ -11,7 +11,9 @@ Get the latest Windows x64 build from [GitHub Releases](https://github.com/soldi
 1. On **Displays**, select a monitor. **Identify** shows which screen corresponds to each number on the map.
 2. Adjust all channels together or pick Red, Green, or Blue. Changes preview live. If the driver rejects a gamma setting, the app keeps a verified value in range when possible. Click **Apply** to keep the preview. **Revert**, Escape, or 15 seconds without changes restores the previous applied color.
 3. Click the save icon on **Displays** or **New preset** on **Presets**, name the preset, and choose the monitors. You can save a verified live adjustment directly. On **Presets**, click **Record shortcut**, press the keys together, and save. The adjacent arrow lets you choose the key and modifiers manually or select **Unassigned** to clear it.
-4. In **Settings**, assign **Next preset** to cycle the saved order. Turn on **Keep running in the tray** to use shortcuts while the window is hidden. **Start with Windows** enables sign-in launch. Select a preset at sign-in if you want colors applied automatically.
+4. In **Settings**, assign **Next preset** to cycle the saved order. Turn on **Hide to tray when minimized** if you want the minimize button to send the window to the tray too. **Start with Windows** enables sign-in launch. Select a preset at sign-in if you want colors applied automatically.
+
+Click **X** to hide the window in the system tray. Global shortcuts continue to work while it is hidden. Click the tray icon to reopen the window, or right-click it and choose **Quit** to exit.
 
 **Restore original color** restores the display calibration recorded before Gamma Penisz adjusted it. The built-in **Default settings** preset applies the restore across displays and has its own assignable shortcut. **Quit** in the tray attempts the same restore on all displays still using a Gamma Penisz adjustment. If Windows or another app has changed the current ramp, Gamma Penisz preserves that change.
 

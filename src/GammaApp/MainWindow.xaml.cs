@@ -37,7 +37,6 @@ public sealed partial class MainWindow : Window
     private long previewDeadline;
     private Guid? activePreset;
     private bool ready, busy, closing, syncing, dialogOpen, topologyQueued, forceTopologyRefresh;
-    private bool startInTrayOnly;
     private StartupTask? startupTask;
     private string? preferenceError;
     private bool recoveryUnavailable;
@@ -98,7 +97,6 @@ public sealed partial class MainWindow : Window
         }
 
         var hide = startup && preferences.StartInTray;
-        startInTrayOnly = hide && !preferences.KeepInTray;
         var trayAvailable = shell.SetTray(preferences.KeepInTray || hide);
         if (!hide || !trayAvailable) ShowWindow();
         if (!trayAvailable) Report("The system tray icon is unavailable.", InfoBarSeverity.Warning);
@@ -144,11 +142,7 @@ public sealed partial class MainWindow : Window
         if (AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized } presenter)
             presenter.Restore();
         Activate();
-        if (startInTrayOnly)
-        {
-            startInTrayOnly = false;
-            shell.SetTray(preferences.KeepInTray);
-        }
+        if (!preferences.KeepInTray) shell.SetTray(false);
     }
 
     private async Task<T> OnDisplayThread<T>(Func<T> action)
@@ -231,15 +225,13 @@ public sealed partial class MainWindow : Window
     {
         args.Cancel = true;
         if (closing) return;
-        if (preferences.KeepInTray && shell.SetTray(true))
+        if (!shell.SetTray(true))
         {
-            sender.Hide();
-            CancelHiddenPreview();
+            Report("The system tray icon is unavailable. The window will stay open.", InfoBarSeverity.Warning);
+            return;
         }
-        else
-        {
-            _ = Quit();
-        }
+        sender.Hide();
+        CancelHiddenPreview();
     }
 
     private void WindowMinimized()

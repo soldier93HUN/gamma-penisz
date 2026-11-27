@@ -117,7 +117,7 @@
                             BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
                             <StackPanel Spacing="12">
                                 <TextBlock Text="Startup and background" Style="{StaticResource SubtitleTextBlockStyle}" />
-                                <ToggleSwitch x:Name="KeepInTray" Header="Keep running in the tray" Toggled="Tray_Toggled" />
+                                <ToggleSwitch x:Name="KeepInTray" Header="Hide to tray when minimized" Toggled="Tray_Toggled" />
                                 <ToggleSwitch x:Name="StartWithWindows" Header="Start with Windows" Toggled="Startup_Toggled" />
                                 <TextBlock x:Name="StartupStatus" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Visibility="Collapsed" />
                                 <ToggleSwitch x:Name="StartInTray" Header="Start in the tray at sign-in" Toggled="StartInTray_Toggled" />
