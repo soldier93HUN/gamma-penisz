@@ -25,8 +25,17 @@ public sealed record ChannelSettings(int Brightness = 0, int Contrast = 0, doubl
         Contrast is >= -82 and <= 82 && Gamma is >= 0.5 and <= 6;
 }
 
-public sealed record ColorSettings(ChannelSettings Red, ChannelSettings Green, ChannelSettings Blue)
+public sealed record VibranceRange(int Min, int Default, int Max, int Step = 1)
 {
+    [JsonIgnore] public bool IsValid => Min <= Default && Default <= Max && Min < Max && Step > 0;
+}
+
+public sealed record ColorSettings(ChannelSettings Red, ChannelSettings Green, ChannelSettings Blue, int? Vibrance = null)
+{
+    public const int MinVibrance = 0;
+    public const int DefaultVibrance = 50;
+    public const int MaxVibrance = 100;
+
     public static ColorSettings Neutral { get; } = new(new(), new(), new());
 
     public double? Get(ColorChannel channel, Adjustment adjustment)
@@ -46,9 +55,66 @@ public sealed record ColorSettings(ChannelSettings Red, ChannelSettings Green, C
     public ColorSettings With(ColorChannel channel, Adjustment adjustment, double value) => new(
         channel is ColorChannel.All or ColorChannel.Red ? Red.With(adjustment, value) : Red,
         channel is ColorChannel.All or ColorChannel.Green ? Green.With(adjustment, value) : Green,
-        channel is ColorChannel.All or ColorChannel.Blue ? Blue.With(adjustment, value) : Blue);
+        channel is ColorChannel.All or ColorChannel.Blue ? Blue.With(adjustment, value) : Blue,
+        Vibrance);
 
-    [JsonIgnore] public bool IsValid => Red?.IsValid == true && Green?.IsValid == true && Blue?.IsValid == true;
+    public ColorSettings WithVibrance(int? vibrance) => this with { Vibrance = vibrance };
+
+    [JsonIgnore] public bool IsValid => Red?.IsValid == true && Green?.IsValid == true && Blue?.IsValid == true &&
+        Vibrance is null or (>= MinVibrance and <= MaxVibrance);
+}
+
+public static class VibranceScale
+{
+    public static int ToDriver(int level, VibranceRange range)
+    {
+        ArgumentNullException.ThrowIfNull(range);
+        if (!range.IsValid || level is < ColorSettings.MinVibrance or > ColorSettings.MaxVibrance)
+            throw new ArgumentException("Invalid vibrance level or range.");
+
+        double raw;
+        if (level == ColorSettings.DefaultVibrance)
+            raw = range.Default;
+        else if (level < ColorSettings.DefaultVibrance)
+            raw = range.Default - (ColorSettings.DefaultVibrance - level) /
+                (double)(ColorSettings.DefaultVibrance - ColorSettings.MinVibrance) * (range.Default - range.Min);
+        else
+            raw = range.Default + (level - ColorSettings.DefaultVibrance) /
+                (double)(ColorSettings.MaxVibrance - ColorSettings.DefaultVibrance) * (range.Max - range.Default);
+
+        var stepped = range.Min + Math.Round((raw - range.Min) / range.Step, MidpointRounding.AwayFromZero) * range.Step;
+        return Math.Clamp((int)stepped, range.Min, range.Max);
+    }
+
+    public static int FromDriver(int raw, VibranceRange range)
+    {
+        ArgumentNullException.ThrowIfNull(range);
+        if (!range.IsValid) throw new ArgumentException("Invalid vibrance range.");
+
+        raw = Math.Clamp(raw, range.Min, range.Max);
+        if (raw == range.Default) return ColorSettings.DefaultVibrance;
+        if (raw < range.Default)
+        {
+            var span = range.Default - range.Min;
+            if (span == 0) return ColorSettings.DefaultVibrance;
+            var scaled = ColorSettings.DefaultVibrance - (range.Default - raw) / (double)span *
+                (ColorSettings.DefaultVibrance - ColorSettings.MinVibrance);
+            return Math.Clamp((int)Math.Round(scaled, MidpointRounding.AwayFromZero),
+                ColorSettings.MinVibrance, ColorSettings.DefaultVibrance);
+        }
+        else
+        {
+            var span = range.Max - range.Default;
+            if (span == 0) return ColorSettings.DefaultVibrance;
+            var scaled = ColorSettings.DefaultVibrance + (raw - range.Default) / (double)span *
+                (ColorSettings.MaxVibrance - ColorSettings.DefaultVibrance);
+            return Math.Clamp((int)Math.Round(scaled, MidpointRounding.AwayFromZero),
+                ColorSettings.DefaultVibrance, ColorSettings.MaxVibrance);
+        }
+    }
+
+    public static bool MatchesDriverPrecision(int actual, int requested, VibranceRange range) =>
+        range.IsValid && actual >= range.Min && actual <= range.Max && Math.Abs(actual - requested) <= range.Step;
 }
 
 public static class ColorCurve

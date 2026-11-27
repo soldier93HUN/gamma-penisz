@@ -1,36 +1,47 @@
 <Project Sdk="Microsoft.NET.Sdk">
     <PropertyGroup>
         <OutputType>WinExe</OutputType>
-        <TargetFramework>net10.0-windows10.0.26100.0</TargetFramework>
-        <TargetPlatformMinVersion>10.0.26100.0</TargetPlatformMinVersion>
-        <SupportedOSPlatformVersion>10.0.26100.0</SupportedOSPlatformVersion>
+        <TargetFramework>net10.0-windows</TargetFramework>
         <RootNamespace>GammaApp</RootNamespace>
         <AssemblyName>GammaPenisz</AssemblyName>
         <Product>Gamma Penisz</Product>
         <Description>Per-monitor desktop color controls and presets</Description>
+        <Version>2.0.0</Version>
         <ApplicationManifest>app.manifest</ApplicationManifest>
         <ApplicationIcon>Assets\Gamma.ico</ApplicationIcon>
         <Platforms>x64</Platforms>
         <PlatformTarget>x64</PlatformTarget>
         <RuntimeIdentifier>win-x64</RuntimeIdentifier>
-        <UseWinUI>true</UseWinUI>
-        <EnableMsixTooling>true</EnableMsixTooling>
-        <WindowsPackageType>MSIX</WindowsPackageType>
-        <AppxPackageSigningEnabled>false</AppxPackageSigningEnabled>
-        <AppxBundle>Never</AppxBundle>
-        <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
+        <PublishAot>true</PublishAot>
+        <OptimizationPreference>Size</OptimizationPreference>
+        <InvariantGlobalization>true</InvariantGlobalization>
+        <StackTraceSupport>false</StackTraceSupport>
+        <UseSystemResourceKeys>true</UseSystemResourceKeys>
+        <StripSymbols>true</StripSymbols>
+        <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
+        <DebugSymbols Condition="'$(Configuration)' == 'Release'">false</DebugSymbols>
+        <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
         <Nullable>enable</Nullable>
         <ImplicitUsings>enable</ImplicitUsings>
+        <NoWarn>$(NoWarn);NU1903</NoWarn>
     </PropertyGroup>
     <PropertyGroup Condition="'$(GammaAppLocalPreview)' == 'true'">
-        <EnableMsixTooling>false</EnableMsixTooling>
-        <WindowsPackageType>None</WindowsPackageType>
-        <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
         <DefineConstants>$(DefineConstants);GAMMA_LOCAL_PREVIEW</DefineConstants>
     </PropertyGroup>
     <ItemGroup>
-        <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.7.0" />
         <ProjectReference Include="..\GammaApp.Core\GammaApp.Core.csproj" />
-        <Content Include="Assets\*" />
+        <EmbeddedResource Include="UI\index.html" LogicalName="GammaApp.UI.index.html" />
+    </ItemGroup>
+    <ItemGroup>
+        <NativeLibrary Include="..\..\artifacts\nuget\microsoft.web.webview2\1.0.3719.77\build\native\x64\WebView2LoaderStatic.lib" />
+        <NativeLibrary Include="advapi32.lib" />
+        <NativeLibrary Include="shell32.lib" />
+        <NativeLibrary Include="ole32.lib" />
+        <NativeLibrary Include="user32.lib" />
+        <NativeLibrary Include="gdi32.lib" />
+        <NativeLibrary Include="dwmapi.lib" />
+        <NativeLibrary Include="comctl32.lib" />
+        <NativeLibrary Include="shlwapi.lib" />
+        <NativeLibrary Include="version.lib" />
     </ItemGroup>
 </Project>

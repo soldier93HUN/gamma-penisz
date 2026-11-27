@@ -3,17 +3,18 @@ using System.Runtime.InteropServices;
 
 namespace GammaApp;
 
-internal sealed class DisplayBackend : IDisplayBackend
+internal sealed unsafe class DisplayBackend : IDisplayBackend, IDisposable
 {
     private const uint OnlyActivePaths = 2;
     private const int InsufficientBuffer = 122;
     private const int SourceNameRequest = 1;
     private const int TargetNameRequest = 2;
     private const int ColorInfoRequest = 15;
+    private readonly VibranceBackend vibrance = new();
 
     public IReadOnlyList<DisplayInfo> Discover() => Discover(probeRamps: true);
 
-    private static IReadOnlyList<DisplayInfo> Discover(bool probeRamps)
+    private IReadOnlyList<DisplayInfo> Discover(bool probeRamps)
     {
         for (var attempt = 0; attempt < 4; attempt++)
         {
@@ -61,31 +62,59 @@ internal sealed class DisplayBackend : IDisplayBackend
         finally { DeleteDC(dc); }
     }
 
-    private static DisplayInfo? Resolve(DisplayInfo display) => Discover(probeRamps: false).FirstOrDefault(candidate =>
+    public int? ReadVibrance(DisplayInfo display)
+    {
+        var resolved = Resolve(display);
+        return resolved is { CanAdjust: true } ? vibrance.Read(resolved) : null;
+    }
+
+    public bool WriteVibrance(DisplayInfo display, int level)
+    {
+        var resolved = Resolve(display);
+        return resolved is { CanAdjust: true } && vibrance.Write(resolved, level);
+    }
+
+    public void Dispose() => vibrance.Dispose();
+
+    private DisplayInfo? Resolve(DisplayInfo display) => Discover(probeRamps: false).FirstOrDefault(candidate =>
         StringComparer.OrdinalIgnoreCase.Equals(candidate.Id, display.Id) && candidate.Source == display.Source);
 
-    private static DisplayInfo Describe(PathInfo path, ModeInfo[] modes, uint modeCount, bool probeRamps, bool mirrored)
+    private DisplayInfo Describe(PathInfo path, ModeInfo[] modes, uint modeCount, bool probeRamps, bool mirrored)
     {
         var source = new SourceName { Header = Header.For<SourceName>(SourceNameRequest, path.Source.Adapter, path.Source.Id) };
-        var hasSource = GetSourceName(ref source) == 0 && !string.IsNullOrEmpty(source.Name);
+        var sourceText = GetSourceName(ref source) == 0 ? ReadWide(source.Name, 32) : "";
+        var hasSource = !string.IsNullOrEmpty(sourceText);
+
         var target = new TargetName { Header = Header.For<TargetName>(TargetNameRequest, path.Target.Adapter, path.Target.Id) };
-        var hasTarget = GetTargetName(ref target) == 0 && !string.IsNullOrEmpty(target.DevicePath);
+        var gotTarget = GetTargetName(ref target) == 0;
+        var friendlyName = gotTarget ? ReadWide(target.FriendlyName, 64) : "";
+        var devicePath = gotTarget ? ReadWide(target.DevicePath, 128) : "";
+        var hasTarget = !string.IsNullOrEmpty(devicePath);
+
         var color = new ColorInfo { Header = Header.For<ColorInfo>(ColorInfoRequest, path.Target.Adapter, path.Target.Id) };
         var hasColor = GetColorInfo(ref color) == 0;
         var mode = path.Source.ModeIndex < modeCount ? modes[path.Source.ModeIndex] : default;
-        var id = hasTarget ? target.DevicePath : $"unavailable:{path.Target.Adapter}:{path.Target.Id}";
-        var name = !string.IsNullOrWhiteSpace(target.FriendlyName) ? target.FriendlyName :
-            hasSource ? source.Name.Replace(@"\\.\DISPLAY", "Display ") : "Display";
+        var id = hasTarget ? devicePath : $"unavailable:{path.Target.Adapter}:{path.Target.Id}";
+        var name = !string.IsNullOrWhiteSpace(friendlyName) ? friendlyName :
+            hasSource ? sourceText.Replace(@"\\.\DISPLAY", "Display ") : "Display";
         var reason = GetSystemMetrics(0x1000) != 0 ? "Remote desktop session" :
             !hasSource || !hasTarget || !path.Target.Available || mode.Type != 1 ? "Display identity or desktop mode unavailable" :
             mirrored ? "Mirrored display" :
             !hasColor ? "Display color mode unavailable" :
             color.ActiveMode == 2 ? "HDR is active" :
             color.ActiveMode != 0 || (color.Flags & 2) != 0 ? "Advanced Color is active" : null;
-        var info = new DisplayInfo(id, name, source.Name ?? "", mode.X, mode.Y, (int)mode.Width, (int)mode.Height, reason);
-        return probeRamps && info.CanAdjust && ReadRaw(info) is null
-            ? info with { Unavailable = "The graphics driver does not expose a gamma ramp" }
-            : info;
+        var info = new DisplayInfo(id, name, sourceText, mode.X, mode.Y, (int)mode.Width, (int)mode.Height, reason);
+        if (!probeRamps || !info.CanAdjust) return info;
+        if (ReadRaw(info) is null)
+            return info with { Unavailable = "The graphics driver does not expose a gamma ramp" };
+        return info with { Vibrance = vibrance.GetRange(info) };
+    }
+
+    private static string ReadWide(char* buffer, int maxChars)
+    {
+        var length = 0;
+        while (length < maxChars && buffer[length] != '\0') length++;
+        return length == 0 ? "" : new string(buffer, 0, length);
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -103,8 +132,9 @@ internal sealed class DisplayBackend : IDisplayBackend
     {
         public AdapterId Adapter;
         public uint Id, ModeIndex, Technology, Rotation, Scaling, RefreshNumerator, RefreshDenominator, ScanLineOrdering;
-        [MarshalAs(UnmanagedType.Bool)] public bool Available;
+        public int AvailableRaw;
         public uint Status;
+        public bool Available => AvailableRaw != 0;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -115,7 +145,6 @@ internal sealed class DisplayBackend : IDisplayBackend
         public uint Flags;
     }
 
-    // The native union occupies 48 bytes. These fields are its DISPLAYCONFIG_SOURCE_MODE member.
     [StructLayout(LayoutKind.Explicit, Size = 64)]
     private struct ModeInfo
     {
@@ -134,15 +163,15 @@ internal sealed class DisplayBackend : IDisplayBackend
         public AdapterId Adapter;
         public uint Id;
 
-        public static Header For<T>(int type, AdapterId adapter, uint id) where T : struct =>
-            new() { Type = type, Size = (uint)Marshal.SizeOf<T>(), Adapter = adapter, Id = id };
+        public static Header For<T>(int type, AdapterId adapter, uint id) where T : unmanaged =>
+            new() { Type = type, Size = (uint)sizeof(T), Adapter = adapter, Id = id };
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct SourceName
     {
         public Header Header;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string Name;
+        public fixed char Name[32];
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -152,8 +181,8 @@ internal sealed class DisplayBackend : IDisplayBackend
         public uint Flags, Technology;
         public ushort EdidManufacturer, EdidProduct;
         public uint ConnectorInstance;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string FriendlyName;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DevicePath;
+        public fixed char FriendlyName[64];
+        public fixed char DevicePath[128];
     }
 
     [StructLayout(LayoutKind.Sequential)]

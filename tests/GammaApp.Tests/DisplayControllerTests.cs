@@ -4,8 +4,10 @@ namespace GammaApp.Tests;
 
 public sealed class DisplayControllerTests
 {
-    private static readonly DisplayInfo Left = new("left", "Monitor", "DISPLAY1", 0, 0, 1920, 1080);
-    private static readonly DisplayInfo Right = new("right", "Monitor", "DISPLAY2", 1920, 0, 1920, 1080);
+    private static readonly VibranceRange AmdRange = new(0, 100, 200, 1);
+    private static readonly VibranceRange NvidiaRange = new(-100, 0, 100, 1);
+    private static readonly DisplayInfo Left = new("left", "Monitor", "DISPLAY1", 0, 0, 1920, 1080, null, AmdRange);
+    private static readonly DisplayInfo Right = new("right", "Monitor", "DISPLAY2", 1920, 0, 1920, 1080, null, NvidiaRange);
     private static readonly ColorSettings Warm = ColorSettings.Neutral.With(ColorChannel.Blue, Adjustment.Gamma, 0.82);
     private static readonly ColorSettings Bright = ColorSettings.Neutral.With(ColorChannel.All, Adjustment.Brightness, 8);
     private static readonly ushort[] Baseline = Enumerable.Range(0, 768).Select(index => (ushort)(index % 256 * 257)).ToArray();
@@ -235,14 +237,139 @@ public sealed class DisplayControllerTests
         Assert.Empty(journal!.Ramps);
     }
 
+    [Fact]
+    public void VibrancePreviewKeepRevertAndRestorePreservesExactOriginalDriverLevel()
+    {
+        backend.SetRawVibrance(Left.Id, 141);
+        var controller = Controller();
+        Assert.Equal(71, controller.CurrentVibrances()[Left.Id]);
+
+        var vivid = ColorSettings.Neutral.WithVibrance(85);
+        Assert.True(controller.Preview(Left, vivid).Success);
+        Assert.Equal(170, backend.ReadVibrance(Left));
+        Assert.Equal(0, backend.ReadVibrance(Right));
+        Assert.Empty(backend.Writes);
+
+        Assert.True(controller.Keep()?.Success);
+        Assert.Equal(vivid, controller.KeptSettings()[Left.Id]);
+
+        Assert.True(controller.Preview(Left, ColorSettings.Neutral.WithVibrance(25)).Success);
+        Assert.Equal(50, backend.ReadVibrance(Left));
+
+        Assert.True(controller.Revert()?.Success);
+        Assert.Equal(170, backend.ReadVibrance(Left));
+
+        Assert.True(Assert.Single(controller.Restore()).Success);
+        Assert.Equal(141, backend.ReadVibrance(Left));
+        Assert.Empty(controller.KeptSettings());
+        Assert.Null(journal!.Vibrances);
+    }
+
+    [Fact]
+    public void LegacySettingsWithoutVibranceDoNotTouchDriverSaturation()
+    {
+        backend.SetRawVibrance(Left.Id, 140);
+        var controller = Controller();
+        Assert.True(controller.Preview(Left, Warm).Success);
+        Assert.True(controller.Keep()?.Success);
+        Assert.Equal(140, backend.ReadVibrance(Left));
+        Assert.Empty(backend.VibranceWrites);
+    }
+
+    [Fact]
+    public void PresetWithVibranceAppliesIndependentlyAcrossDifferentVendorRanges()
+    {
+        var controller = Controller();
+        var leftColor = Bright.WithVibrance(75);
+        var rightColor = Warm.WithVibrance(25);
+        var results = controller.Apply(new(Guid.NewGuid(), "Gaming",
+            [new(Left.Id, Left.Name, leftColor), new(Right.Id, Right.Name, rightColor)]));
+
+        Assert.All(results, result => Assert.True(result.Success));
+        Assert.Equal(150, backend.ReadVibrance(Left));
+        Assert.Equal(-50, backend.ReadVibrance(Right));
+        Assert.Equal(ColorCurve.Compose(Baseline, leftColor), backend.Read(Left));
+        Assert.Equal(ColorCurve.Compose(Baseline, rightColor), backend.Read(Right));
+    }
+
+    [Fact]
+    public void VibranceWriteRejectionRollsBackAnyRampChange()
+    {
+        backend.IgnoreVibranceWrites = true;
+        var controller = Controller();
+        var result = controller.Preview(Left, Bright.WithVibrance(80));
+        Assert.False(result.Success);
+        Assert.Equal(Baseline, backend.Read(Left));
+        Assert.Equal(100, backend.ReadVibrance(Left));
+        Assert.Empty(journal!.Ramps);
+        Assert.Null(journal.Vibrances);
+    }
+
+    [Fact]
+    public void UnexpectedSharedVibranceRollsBackAndDisablesVibranceWithoutBreakingRamps()
+    {
+        backend.Displays = [Left, Right with { Vibrance = AmdRange }];
+        backend.SetRawVibrance(Right.Id, 100);
+        backend.ShareVibrance = true;
+        var controller = Controller();
+        var result = controller.Preview(Left, ColorSettings.Neutral.WithVibrance(80));
+        Assert.False(result.Success);
+        Assert.Contains("changed another display", result.Message);
+        Assert.Equal(100, backend.ReadVibrance(Left));
+        Assert.Equal(100, backend.ReadVibrance(Right with { Vibrance = AmdRange }));
+        Assert.All(controller.Discover(), display =>
+        {
+            Assert.True(display.CanAdjust);
+            Assert.False(display.CanAdjustVibrance);
+        });
+        Assert.True(controller.Preview(Left, Warm).Success);
+    }
+
+    [Fact]
+    public void ExternalVibranceChangeIsPreservedOnRestoreAndRecovery()
+    {
+        var controller = Controller();
+        Assert.True(controller.Preview(Left, ColorSettings.Neutral.WithVibrance(80)).Success);
+        Assert.True(controller.Keep()?.Success);
+        backend.SetRawVibrance(Left.Id, 190);
+
+        var result = Assert.Single(controller.Restore());
+        Assert.False(result.Success);
+        Assert.Equal(190, backend.ReadVibrance(Left));
+        Assert.Null(journal!.Vibrances);
+
+        backend.SetRawVibrance(Left.Id, 160);
+        var recovered = Assert.Single(Controller().Recover(new(1, [], [new(Left.Id, 100, 100, 160)])));
+        Assert.True(recovered.Success);
+        Assert.Equal(100, backend.ReadVibrance(Left));
+    }
+
+    [Fact]
+    public void UnsupportedVibranceDisplayFailsCleanlyWhenVibranceIsRequested()
+    {
+        var noVib = Left with { Vibrance = null };
+        backend.Displays = [noVib, Right];
+        var result = Controller().Preview(noVib, ColorSettings.Neutral.WithVibrance(75));
+        Assert.False(result.Success);
+        Assert.Contains("digital vibrance", result.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Empty(backend.Writes);
+        Assert.Empty(backend.VibranceWrites);
+    }
+
     private sealed class FakeDisplay : IDisplayBackend
     {
         private readonly Dictionary<string, ushort[]> ramps = new() { [Left.Id] = Baseline, [Right.Id] = Baseline };
+        private readonly Dictionary<string, int> vibrances = new() { [Left.Id] = 100, [Right.Id] = 0 };
         public DisplayInfo[] Displays { get; set; } = [Left, Right];
         public List<string> Writes { get; } = [];
+        public List<string> VibranceWrites { get; } = [];
         public bool IgnoreWrites { get; set; }
+        public bool IgnoreVibranceWrites { get; set; }
         public bool ShareRamp { get; set; }
+        public bool ShareVibrance { get; set; }
         public Func<DisplayInfo, ushort[], bool>? Reject { get; set; }
+
+        public void SetRawVibrance(string id, int value) => vibrances[id] = value;
 
         public IReadOnlyList<DisplayInfo> Discover() => Displays;
         public ushort[] Read(DisplayInfo display) => ramps[display.Id].ToArray();
@@ -253,6 +380,19 @@ public sealed class DisplayControllerTests
             ramps[display.Id] = ramp.ToArray();
             if (ShareRamp)
                 foreach (var peer in Displays) ramps[peer.Id] = ramp.ToArray();
+            return true;
+        }
+
+        public int? ReadVibrance(DisplayInfo display) =>
+            display.CanAdjustVibrance && vibrances.TryGetValue(display.Id, out var value) ? value : null;
+
+        public bool WriteVibrance(DisplayInfo display, int level)
+        {
+            VibranceWrites.Add(display.Id);
+            if (IgnoreVibranceWrites) return true;
+            vibrances[display.Id] = level;
+            if (ShareVibrance)
+                foreach (var peer in Displays) vibrances[peer.Id] = level;
             return true;
         }
     }

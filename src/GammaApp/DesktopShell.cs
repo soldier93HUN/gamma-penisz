@@ -1,63 +1,76 @@
 using GammaApp.Core;
 using System.ComponentModel;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace GammaApp;
 
-internal sealed class DesktopShell : IDisposable
+internal sealed unsafe class DesktopShell : IDisposable
 {
     private const uint TrayMessage = 0x8001;
     private const uint HotkeyMessage = 0x0312;
+    private static DesktopShell? activeInstance;
     private readonly ShortcutBindings hotkeys;
-    private readonly WndProc procedure;
     private readonly string className = $"GammaApp.MessageWindow.{Environment.ProcessId}";
     private readonly IntPtr instance = GetModuleHandle(null);
     private readonly uint taskbarCreated = RegisterWindowMessage("TaskbarCreated");
+    public static readonly uint ActivateMessage = RegisterWindowMessage("GammaApp.Desktop.Activate");
     private readonly IntPtr window;
-    private readonly IntPtr icon;
+    private readonly IntPtr smallIcon;
+    private readonly IntPtr bigIcon;
     private bool trayWanted, trayRegistered;
-    private IntPtr observedWindow;
-    private SubclassProc? subclass;
+
+    public IntPtr SmallIcon => smallIcon;
+    public IntPtr BigIcon => bigIcon;
 
     public Action<Guid>? HotkeyPressed { get; set; }
     public Action<bool>? TopologyChanged { get; set; }
     public Action? SessionEnding { get; set; }
     public Action? Open { get; set; }
-    public Func<IReadOnlyList<(string Name, Action Action)>>? Menu { get; set; }
-
-    public void WatchMinimize(IntPtr target, Action minimize)
-    {
-        subclass = (hwnd, message, wParam, lParam, _, _) =>
-        {
-            if (message == 0x0005 && wParam == new IntPtr(1)) minimize();
-            return DefSubclassProc(hwnd, message, wParam, lParam);
-        };
-        if (!SetWindowSubclass(target, subclass, 1, 0)) throw new Win32Exception();
-        observedWindow = target;
-    }
+    public Func<IReadOnlyList<(string Name, bool Checked, bool SeparatorAfter, Action? Action)>>? Menu { get; set; }
 
     public DesktopShell()
     {
-        procedure = WindowProcedure;
-        var windowClass = new WindowClass
+        activeInstance = this;
+        smallIcon = LoadAppIcon(GetSystemMetrics(49), GetSystemMetrics(50));
+        bigIcon = LoadAppIcon(GetSystemMetrics(11), GetSystemMetrics(12));
+
+        fixed (char* pClassName = className)
         {
-            Size = (uint)Marshal.SizeOf<WindowClass>(),
-            Procedure = procedure,
-            Instance = instance,
-            Name = className
-        };
-        if (RegisterClassEx(ref windowClass) == 0) throw new Win32Exception();
-        window = CreateWindowEx(0, className, $"{MainWindow.AppName} events", 0, 0, 0, 0, 0,
+            var windowClass = new WindowClass
+            {
+                Size = (uint)sizeof(WindowClass),
+                Procedure = &StaticWindowProcedure,
+                Instance = instance,
+                Name = pClassName
+            };
+            if (RegisterClassEx(ref windowClass) == 0) throw new Win32Exception();
+        }
+
+        window = CreateWindowEx(0, className, $"{StudioWindow.AppName} events", 0, 0, 0, 0, 0,
             IntPtr.Zero, IntPtr.Zero, instance, IntPtr.Zero);
         if (window == IntPtr.Zero)
         {
             UnregisterClass(className, instance);
             throw new Win32Exception();
         }
+
         hotkeys = new ShortcutBindings(
             (id, shortcut) => RegisterHotKey(window, id, (uint)shortcut.Modifiers | 0x4000, shortcut.Key),
             id => UnregisterHotKey(window, id));
-        icon = LoadImage(IntPtr.Zero, Path.Combine(AppContext.BaseDirectory, "Assets", "Gamma.ico"), 1, 0, 0, 0x50);
+    }
+
+    private IntPtr LoadAppIcon(int width, int height)
+    {
+        var embedded = LoadImageById(instance, (IntPtr)32512, 1, width, height, 0);
+        if (embedded != IntPtr.Zero) return embedded;
+        var filePath = Path.Combine(AppContext.BaseDirectory, "Assets", "Gamma.ico");
+        if (File.Exists(filePath))
+        {
+            var fromDisk = LoadImageFromFile(IntPtr.Zero, filePath, 1, width, height, 0x10);
+            if (fromDisk != IntPtr.Zero) return fromDisk;
+        }
+        return LoadIcon(IntPtr.Zero, (IntPtr)32512);
     }
 
     public bool Bind(Guid action, Hotkey? shortcut) => hotkeys.Bind(action, shortcut);
@@ -68,22 +81,42 @@ internal sealed class DesktopShell : IDisposable
         if (enabled == trayRegistered) return true;
         var data = new NotifyIconData
         {
-            Size = (uint)Marshal.SizeOf<NotifyIconData>(), Window = window, Id = 1,
-            Flags = 0x87, Callback = TrayMessage, Icon = icon != IntPtr.Zero ? icon : LoadIcon(IntPtr.Zero, (IntPtr)32512),
-            Tip = MainWindow.AppName
+            Size = (uint)sizeof(NotifyIconData),
+            Window = window,
+            Id = 1,
+            Flags = 0x87,
+            Callback = TrayMessage,
+            Icon = smallIcon
         };
+        WriteWide(data.Tip, 128, StudioWindow.AppName);
         if (!Shell_NotifyIcon(enabled ? 0u : 2u, ref data)) return false;
         trayRegistered = enabled;
         if (enabled)
         {
-            data.Version = 4;
+            data.VersionOrTimeout = 4;
             Shell_NotifyIcon(4, ref data);
         }
         return true;
     }
 
+    private static void WriteWide(char* target, int capacity, string text)
+    {
+        var len = Math.Min(capacity - 1, text.Length);
+        text.AsSpan(0, len).CopyTo(new Span<char>(target, capacity));
+        target[len] = '\0';
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static IntPtr StaticWindowProcedure(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam) =>
+        activeInstance is { } shell ? shell.WindowProcedure(hwnd, message, wParam, lParam) : DefWindowProc(hwnd, message, wParam, lParam);
+
     private IntPtr WindowProcedure(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam)
     {
+        if (ActivateMessage != 0 && message == ActivateMessage)
+        {
+            Open?.Invoke();
+            return new IntPtr(1);
+        }
         if (taskbarCreated != 0 && message == taskbarCreated)
         {
             trayRegistered = false;
@@ -109,7 +142,7 @@ internal sealed class DesktopShell : IDisposable
         else if (message == TrayMessage)
         {
             var notification = (uint)(lParam.ToInt64() & 0xffff);
-            if (notification is 0x400 or 0x401 or 0x203) Open?.Invoke();
+            if (notification is 0x400 or 0x401 or 0x202 or 0x203) Open?.Invoke();
             if (notification is 0x007B or 0x0205) ShowMenu(wParam, notification == 0x007B);
         }
         return DefWindowProc(hwnd, message, wParam, lParam);
@@ -123,41 +156,49 @@ internal sealed class DesktopShell : IDisposable
         try
         {
             for (var i = 0; i < items.Count; i++)
-                AppendMenu(menu, 0, (nuint)(i + 1), items[i].Name.Replace("&", "&&"));
+            {
+                var item = items[i];
+                var flags = item.Checked ? 0x0008u : 0u;
+                AppendMenu(menu, flags, (nuint)(i + 1), item.Name.Replace("&", "&&"));
+                if (item.SeparatorAfter) AppendMenu(menu, 0x0800u, 0, "");
+            }
             var point = new Point { X = (short)coordinates.ToInt64(), Y = (short)(coordinates.ToInt64() >> 16) };
             if (!useCoordinates || (point.X == -1 && point.Y == -1))
                 GetCursorPos(out point);
             SetForegroundWindow(window);
             var selected = TrackPopupMenu(menu, 0x0102, point.X, point.Y, 0, window, IntPtr.Zero);
             PostMessage(window, 0, IntPtr.Zero, IntPtr.Zero);
-            if (selected > 0 && selected <= items.Count) items[(int)selected - 1].Action();
+            if (selected > 0 && selected <= items.Count) items[(int)selected - 1].Action?.Invoke();
         }
         finally { DestroyMenu(menu); }
     }
 
+    public static void NotifyExistingInstance()
+    {
+        if (ActivateMessage != 0)
+            SendNotifyMessage((IntPtr)0xFFFF, ActivateMessage, IntPtr.Zero, IntPtr.Zero);
+    }
+
     public void Dispose()
     {
-        if (observedWindow != IntPtr.Zero && subclass is not null)
-            RemoveWindowSubclass(observedWindow, subclass, 1);
         SetTray(false);
         hotkeys.Dispose();
         DestroyWindow(window);
         UnregisterClass(className, instance);
-        if (icon != IntPtr.Zero) DestroyIcon(icon);
-        GC.KeepAlive(procedure);
+        if (smallIcon != IntPtr.Zero) DestroyIcon(smallIcon);
+        if (bigIcon != IntPtr.Zero) DestroyIcon(bigIcon);
+        if (ReferenceEquals(activeInstance, this)) activeInstance = null;
     }
 
-    private delegate IntPtr WndProc(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
-    private delegate IntPtr SubclassProc(IntPtr window, uint message, IntPtr wParam, IntPtr lParam, nuint id, nuint reference);
-
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    [StructLayout(LayoutKind.Sequential)]
     private struct WindowClass
     {
         public uint Size, Style;
-        public WndProc Procedure;
+        public delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr, IntPtr, IntPtr> Procedure;
         public int ClassExtra, WindowExtra;
         public IntPtr Instance, Icon, Cursor, Background;
-        public string? MenuName, Name;
+        public char* MenuName;
+        public char* Name;
         public IntPtr SmallIcon;
     }
 
@@ -168,11 +209,11 @@ internal sealed class DesktopShell : IDisposable
         public IntPtr Window;
         public uint Id, Flags, Callback;
         public IntPtr Icon;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Tip;
+        public fixed char Tip[128];
         public uint State, StateMask;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string Info;
-        public uint Version;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string InfoTitle;
+        public fixed char Info[256];
+        public uint VersionOrTimeout;
+        public fixed char InfoTitle[64];
         public uint InfoFlags;
         public Guid Guid;
         public IntPtr BalloonIcon;
@@ -182,27 +223,27 @@ internal sealed class DesktopShell : IDisposable
     private struct Point { public int X, Y; }
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr GetModuleHandle(string? module);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern ushort RegisterClassEx(ref WindowClass windowClass);
+    [DllImport("user32.dll", EntryPoint = "RegisterClassExW", SetLastError = true)] private static extern ushort RegisterClassEx(ref WindowClass windowClass);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool UnregisterClass(string name, IntPtr instance);
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern IntPtr CreateWindowEx(uint exStyle, string className,
         string title, uint style, int x, int y, int width, int height, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr parameter);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr DefWindowProc(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll", EntryPoint = "DefWindowProcW")] private static extern IntPtr DefWindowProc(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] private static extern bool DestroyWindow(IntPtr hwnd);
     [DllImport("user32.dll", SetLastError = true)] private static extern bool RegisterHotKey(IntPtr hwnd, int id, uint modifiers, uint key);
     [DllImport("user32.dll")] private static extern bool UnregisterHotKey(IntPtr hwnd, int id);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern uint RegisterWindowMessage(string message);
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode)] private static extern bool Shell_NotifyIcon(uint message, ref NotifyIconData data);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr LoadImage(IntPtr instance, string name, uint type, int width, int height, uint flags);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr LoadIcon(IntPtr instance, IntPtr resource);
+    [DllImport("user32.dll")] private static extern bool SendNotifyMessage(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("shell32.dll", EntryPoint = "Shell_NotifyIconW")] private static extern bool Shell_NotifyIcon(uint message, ref NotifyIconData data);
+    [DllImport("user32.dll", EntryPoint = "LoadImageW")] private static extern IntPtr LoadImageById(IntPtr instance, IntPtr resourceId, uint type, int width, int height, uint flags);
+    [DllImport("user32.dll", EntryPoint = "LoadImageW", CharSet = CharSet.Unicode)] private static extern IntPtr LoadImageFromFile(IntPtr instance, string name, uint type, int width, int height, uint flags);
+    [DllImport("user32.dll", EntryPoint = "LoadIconW")] private static extern IntPtr LoadIcon(IntPtr instance, IntPtr resource);
     [DllImport("user32.dll")] private static extern bool DestroyIcon(IntPtr handle);
+    [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
     [DllImport("user32.dll")] private static extern IntPtr CreatePopupMenu();
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool AppendMenu(IntPtr menu, uint flags, nuint id, string text);
     [DllImport("user32.dll")] private static extern bool GetCursorPos(out Point point);
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr window);
     [DllImport("user32.dll")] private static extern uint TrackPopupMenu(IntPtr menu, uint flags, int x, int y, int reserved, IntPtr owner, IntPtr rect);
     [DllImport("user32.dll")] private static extern bool DestroyMenu(IntPtr menu);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
-    [DllImport("comctl32.dll")] private static extern bool SetWindowSubclass(IntPtr hwnd, SubclassProc procedure, nuint id, nuint reference);
-    [DllImport("comctl32.dll")] private static extern bool RemoveWindowSubclass(IntPtr hwnd, SubclassProc procedure, nuint id);
-    [DllImport("comctl32.dll")] private static extern IntPtr DefSubclassProc(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll", EntryPoint = "PostMessageW")] private static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
 }
