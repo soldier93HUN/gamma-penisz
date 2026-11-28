@@ -65,8 +65,17 @@ internal sealed unsafe class WebViewHost : IDisposable
         if (creating) return;
         creating = true;
         var expectedGen = ++generation;
-        Directory.CreateDirectory(userDataFolder);
 
+        // Reuse the lightweight environment factory if already initialized for instant, race-free tray reopen.
+        if (environment != IntPtr.Zero)
+        {
+            var vtbl = *(IntPtr**)environment;
+            var hrCtrl = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, int>)vtbl[3])(environment, parentHwnd, ctrlHandlerCom);
+            if (hrCtrl >= 0) return;
+            ReleaseCom(ref environment);
+        }
+
+        Directory.CreateDirectory(userDataFolder);
         fixed (char* pUserData = userDataFolder)
         {
             var hr = CreateCoreWebView2EnvironmentWithOptions(IntPtr.Zero, (IntPtr)pUserData, IntPtr.Zero, envHandlerCom);
@@ -78,7 +87,7 @@ internal sealed unsafe class WebViewHost : IDisposable
         }
     }
 
-    public void DetachAndReleaseMemory()
+    public void DetachAndReleaseMemory(bool releaseEnvironment = false)
     {
         generation++;
         creating = false;
@@ -101,7 +110,8 @@ internal sealed unsafe class WebViewHost : IDisposable
             ((delegate* unmanaged[Stdcall]<IntPtr, int>)vtbl[24])(controller); // Close()
             ReleaseCom(ref controller);
         }
-        ReleaseCom(ref environment);
+        if (releaseEnvironment)
+            ReleaseCom(ref environment);
     }
 
     public void UpdateBounds()
@@ -446,7 +456,7 @@ internal sealed unsafe class WebViewHost : IDisposable
 
     public void Dispose()
     {
-        DetachAndReleaseMemory();
+        DetachAndReleaseMemory(releaseEnvironment: true);
         FreeComHandler(ref envHandlerCom);
         FreeComHandler(ref ctrlHandlerCom);
         FreeComHandler(ref msgHandlerCom);

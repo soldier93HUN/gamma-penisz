@@ -70,9 +70,9 @@ internal sealed class StudioWindow : IDisposable
 
         shell = new DesktopShell
         {
-            Open = () => PostToUi(ShowWindow),
-            HotkeyPressed = id => PostToUi(() => RunShortcut(id)),
-            TopologyChanged = force => PostToUi(() => QueueTopologyRefresh(force)),
+            Open = ShowWindow,
+            HotkeyPressed = RunShortcut,
+            TopologyChanged = QueueTopologyRefresh,
             SessionEnding = RestoreOnSessionEnd,
             Menu = TrayMenu
         };
@@ -236,13 +236,13 @@ internal sealed class StudioWindow : IDisposable
     {
         if (closing) return;
         windowVisible = true;
-        uiReady = webView.IsReady && uiReady;
-        webView.Attach(hwnd);
         if (IsIconic(hwnd))
             ShowWindowNative(hwnd, 9 /* SW_RESTORE */);
         else
             ShowWindowNative(hwnd, 5 /* SW_SHOW */);
         SetForegroundWindow(hwnd);
+        uiReady = webView.IsReady && uiReady;
+        webView.Attach(hwnd);
         UpdateWebViewLayout();
         if (!preferences.KeepInTray && verifyUiDirectory is null) shell.SetTray(false);
         PushState();
@@ -263,9 +263,7 @@ internal sealed class StudioWindow : IDisposable
         manualShortcutOpen = false;
         ShowWindowNative(hwnd, 0 /* SW_HIDE */);
         CancelHiddenPreview();
-        // Dispose WebView2 while hidden in the tray so RAM drops down to ~3-5 MB!
-        webView.DetachAndReleaseMemory();
-        GC.Collect(2, GCCollectionMode.Aggressive, blocking: false, compacting: true);
+        webView.DetachAndReleaseMemory(releaseEnvironment: false);
     }
 
     private void ShowFatalWebViewError(string message)
@@ -596,6 +594,7 @@ internal sealed class StudioWindow : IDisposable
         {
             case "ready":
                 uiReady = true;
+                UpdateWebViewLayout();
                 PushState();
                 if (verifyUiDirectory is not null)
                     _ = RunUiVerificationCaptureAsync(verifyUiDirectory);
@@ -1178,16 +1177,16 @@ internal sealed class StudioWindow : IDisposable
         };
         if (preferences.Presets.Count > 0)
         {
-            menu.Add(("Next preset", false, false, () => PostToUi(() => RunShortcut(NextPresetAction))));
+            menu.Add(("Next preset", false, false, () => RunShortcut(NextPresetAction)));
             for (var i = 0; i < preferences.Presets.Count; i++)
             {
                 var preset = preferences.Presets[i];
                 var isLast = i == preferences.Presets.Count - 1;
-                menu.Add((preset.Name, preset.Id == activePreset, isLast, () => PostToUi(() => _ = ApplyPreset(preset))));
+                menu.Add((preset.Name, preset.Id == activePreset, isLast, () => _ = ApplyPreset(preset)));
             }
         }
-        menu.Add((DefaultPresetName, activePreset == DefaultPresetAction, true, () => PostToUi(() => _ = RestoreDisplay(null))));
-        menu.Add(("Quit", false, false, () => PostToUi(() => _ = QuitAsync())));
+        menu.Add((DefaultPresetName, activePreset == DefaultPresetAction, true, () => _ = RestoreDisplay(null)));
+        menu.Add(("Quit", false, false, () => _ = QuitAsync()));
         return menu;
     }
 

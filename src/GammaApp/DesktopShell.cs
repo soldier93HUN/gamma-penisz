@@ -18,7 +18,8 @@ internal sealed unsafe class DesktopShell : IDisposable
     private readonly IntPtr window;
     private readonly IntPtr smallIcon;
     private readonly IntPtr bigIcon;
-    private bool trayWanted, trayRegistered;
+    private bool trayWanted, trayRegistered, trayVersion4;
+    private long lastOpenTick;
 
     public IntPtr SmallIcon => smallIcon;
     public IntPtr BigIcon => bigIcon;
@@ -84,7 +85,7 @@ internal sealed unsafe class DesktopShell : IDisposable
             Size = (uint)sizeof(NotifyIconData),
             Window = window,
             Id = 1,
-            Flags = 0x87,
+            Flags = 0x07, // NIF_MESSAGE | NIF_ICON | NIF_TIP
             Callback = TrayMessage,
             Icon = smallIcon
         };
@@ -94,7 +95,16 @@ internal sealed unsafe class DesktopShell : IDisposable
         if (enabled)
         {
             data.VersionOrTimeout = 4;
-            Shell_NotifyIcon(4, ref data);
+            trayVersion4 = Shell_NotifyIcon(4, ref data);
+            if (trayVersion4)
+            {
+                data.Flags = 0x87; // add NIF_SHOWTIP for VERSION_4
+                Shell_NotifyIcon(1, ref data);
+            }
+        }
+        else
+        {
+            trayVersion4 = false;
         }
         return true;
     }
@@ -142,8 +152,26 @@ internal sealed unsafe class DesktopShell : IDisposable
         else if (message == TrayMessage)
         {
             var notification = (uint)(lParam.ToInt64() & 0xffff);
-            if (notification is 0x400 or 0x401 or 0x202 or 0x203) Open?.Invoke();
-            if (notification is 0x007B or 0x0205) ShowMenu(wParam, notification == 0x007B);
+            var isOpen = trayVersion4
+                ? notification is 0x400 or 0x401 or 0x203
+                : notification is 0x202 or 0x203;
+            var isMenu = trayVersion4
+                ? notification == 0x007B
+                : notification == 0x0205;
+
+            if (isOpen)
+            {
+                var now = Environment.TickCount64;
+                if (now - lastOpenTick >= 120)
+                {
+                    lastOpenTick = now;
+                    Open?.Invoke();
+                }
+            }
+            else if (isMenu)
+            {
+                ShowMenu(wParam, trayVersion4 && notification == 0x007B);
+            }
         }
         return DefWindowProc(hwnd, message, wParam, lParam);
     }
